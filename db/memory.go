@@ -17,6 +17,35 @@ const (
 	FieldTypeJSON   FieldType = "json"
 )
 
+// ConflictAction specifies what to do when a record with the same primary key already exists.
+type ConflictAction int
+
+const (
+	// ConflictError returns an error if a record with the same primary key exists (default behavior).
+	ConflictError ConflictAction = iota
+	// ConflictDoNothing ignores the insert if a record with the same primary key exists.
+	ConflictDoNothing
+	// ConflictDoUpdate updates the existing record with the new values.
+	ConflictDoUpdate
+)
+
+// MergeFunc is a function that merges a new value into an existing value.
+// It receives the existing value and the new value, and returns the merged result.
+type MergeFunc func(existing, new any) any
+
+// ConflictOptions specifies how to handle conflicts during insert operations.
+type ConflictOptions struct {
+	// Action specifies what to do on conflict.
+	Action ConflictAction
+	// UpdateFields specifies which fields to update when Action is ConflictDoUpdate.
+	// If empty, all fields from the new record will be used to update.
+	UpdateFields []string
+	// MergeFuncs specifies custom merge functions for specific fields.
+	// When a field has a MergeFunc, it will be called with (existingValue, newValue)
+	// to compute the final value. This is useful for operations like incrementing counters.
+	MergeFuncs map[string]MergeFunc
+}
+
 type Field struct {
 	Name     string
 	Type     FieldType
@@ -113,6 +142,71 @@ func (db *DB) Insert(ctx context.Context, tableName string, record Record) error
 	return nil
 }
 
+// InsertOnConflict inserts a record with configurable conflict handling, similar to PostgreSQL's ON CONFLICT.
+func (db *DB) InsertOnConflict(ctx context.Context, tableName string, record Record, opts ConflictOptions) error {
+	db.mu.RLock()
+	table, exists := db.tables[tableName]
+	db.mu.RUnlock()
+
+	if !exists {
+		return fmt.Errorf("table %s does not exist", tableName)
+	}
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+
+	pk, ok := record[table.schema.PrimaryKey]
+	if !ok {
+		return fmt.Errorf("primary key %s not found in record", table.schema.PrimaryKey)
+	}
+
+	pkStr := fmt.Sprintf("%v", pk)
+	existing, exists := table.records[pkStr]
+
+	if exists {
+		switch opts.Action {
+		case ConflictError:
+			return fmt.Errorf("record with primary key %v already exists", pk)
+		case ConflictDoNothing:
+			return nil
+		case ConflictDoUpdate:
+			fieldsToUpdate := opts.UpdateFields
+			if len(fieldsToUpdate) == 0 {
+				// Update all fields from the new record
+				for k := range record {
+					fieldsToUpdate = append(fieldsToUpdate, k)
+				}
+			}
+			for _, field := range fieldsToUpdate {
+				newVal, hasNew := record[field]
+				if !hasNew {
+					continue
+				}
+				// Check if there's a custom merge function for this field
+				if opts.MergeFuncs != nil {
+					if mergeFn, hasMerge := opts.MergeFuncs[field]; hasMerge {
+						existing[field] = mergeFn(existing[field], newVal)
+						continue
+					}
+				}
+				existing[field] = newVal
+			}
+			return nil
+		}
+	}
+
+	// Record doesn't exist, insert it
+	table.records[pkStr] = record
+
+	for idxField := range table.indexes {
+		if val, ok := record[idxField]; ok {
+			table.indexes[idxField][val] = append(table.indexes[idxField][val], pkStr)
+		}
+	}
+
+	return nil
+}
+
 func (db *DB) Upsert(ctx context.Context, tableName string, record Record) error {
 	db.mu.RLock()
 	table, exists := db.tables[tableName]
@@ -178,6 +272,91 @@ func (db *DB) InsertBatch(ctx context.Context, tableName string, records []Recor
 	for _, record := range records {
 		pk := record[table.schema.PrimaryKey]
 		pkStr := fmt.Sprintf("%v", pk)
+		table.records[pkStr] = record
+
+		for idxField := range table.indexes {
+			if val, ok := record[idxField]; ok {
+				table.indexes[idxField][val] = append(table.indexes[idxField][val], pkStr)
+			}
+		}
+	}
+
+	return nil
+}
+
+// InsertBatchOnConflict inserts multiple records with configurable conflict handling.
+// All records must be valid - if any record fails validation, no records are inserted.
+func (db *DB) InsertBatchOnConflict(ctx context.Context, tableName string, records []Record, opts ConflictOptions) error {
+	if len(records) == 0 {
+		return nil
+	}
+
+	db.mu.RLock()
+	table, exists := db.tables[tableName]
+	db.mu.RUnlock()
+
+	if !exists {
+		return fmt.Errorf("table %s does not exist", tableName)
+	}
+
+	// Validate all records first before making any changes
+	for i, record := range records {
+		if _, ok := record[table.schema.PrimaryKey]; !ok {
+			return fmt.Errorf("record %d: primary key %s not found in record", i, table.schema.PrimaryKey)
+		}
+	}
+
+	// For ConflictError action, check for conflicts before making any changes
+	if opts.Action == ConflictError {
+		table.mu.RLock()
+		for i, record := range records {
+			pk := record[table.schema.PrimaryKey]
+			pkStr := fmt.Sprintf("%v", pk)
+			if _, exists := table.records[pkStr]; exists {
+				table.mu.RUnlock()
+				return fmt.Errorf("record %d: record with primary key %v already exists", i, pk)
+			}
+		}
+		table.mu.RUnlock()
+	}
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+
+	for _, record := range records {
+		pk := record[table.schema.PrimaryKey]
+		pkStr := fmt.Sprintf("%v", pk)
+		existing, exists := table.records[pkStr]
+
+		if exists {
+			switch opts.Action {
+			case ConflictDoNothing:
+				continue
+			case ConflictDoUpdate:
+				fieldsToUpdate := opts.UpdateFields
+				if len(fieldsToUpdate) == 0 {
+					for k := range record {
+						fieldsToUpdate = append(fieldsToUpdate, k)
+					}
+				}
+				for _, field := range fieldsToUpdate {
+					newVal, hasNew := record[field]
+					if !hasNew {
+						continue
+					}
+					if opts.MergeFuncs != nil {
+						if mergeFn, hasMerge := opts.MergeFuncs[field]; hasMerge {
+							existing[field] = mergeFn(existing[field], newVal)
+							continue
+						}
+					}
+					existing[field] = newVal
+				}
+				continue
+			}
+		}
+
+		// Record doesn't exist, insert it
 		table.records[pkStr] = record
 
 		for idxField := range table.indexes {
